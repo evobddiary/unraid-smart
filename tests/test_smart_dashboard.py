@@ -3,6 +3,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
+from smart_dashboard.bridge import collect_once
 from smart_dashboard.store import Store, metrics
 
 
@@ -50,6 +51,22 @@ class SmartDashboardTest(unittest.TestCase):
         job = self.store.claim_due(now)[0]
         self.store.finish(job["id"], "passed", now.timestamp())
         self.assertEqual(self.store.results("serial-1")[0]["state"], "passed")
+
+    def test_collection_saves_data_only_for_its_returned_serial(self):
+        replies = {
+            "/v1/drives": ["serial-1", "serial-2"],
+            "/v1/report?serial=serial-1": {
+                "serial_number": "serial-1", "temperature": {"current": 31},
+            },
+            "/v1/report?serial=serial-2": {
+                "serial_number": "unexpected", "temperature": {"current": 34},
+            },
+        }
+        with self.assertLogs(level="WARNING"):
+            count = collect_once(self.store, request=lambda _path, route: replies[route])
+        self.assertEqual(count, 1)
+        self.assertEqual(self.store.history("serial-1")[0]["metrics"]["temperature"], 31)
+        self.assertEqual(self.store.history("serial-2"), [])
 
 
 if __name__ == "__main__":

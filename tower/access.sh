@@ -80,6 +80,7 @@ wait_healthy() {
 
 deploy() {
     local digest=$1 repo image current='' previous='' fresh='' result
+    local -a bridge_mount=()
     repo=$(repository) || { reject 'No valid image repository configured on Tower.'; return; }
     image="$repo@$digest"
     tower_lock || { reject 'Another deployment is in progress.'; return; }
@@ -97,6 +98,9 @@ deploy() {
         return
     }
     ensure_volume || { reject 'The application volume is unavailable or has unexpected settings.'; return; }
+    if [[ -S /run/codex-unraid-smart/smart.sock ]]; then
+        bridge_mount=(--mount type=bind,source=/run/codex-unraid-smart,target=/run/tower-smart,readonly)
+    fi
 
     if [[ -n $current ]]; then
         # Stop any previous instance before sharing application state.
@@ -113,7 +117,7 @@ deploy() {
         --security-opt=no-new-privileges --pids-limit=128 --memory=256m --cpus=1 \
         --log-opt max-size=5m --log-opt max-file=2 \
         --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
-        --mount "type=volume,source=$VOLUME,target=/data" "$image") &&
+        --mount "type=volume,source=$VOLUME,target=/data" "${bridge_mount[@]}" "$image") &&
         [[ $fresh =~ ^[a-f0-9]{64}$ ]] &&
         tower_docker start "$fresh" >/dev/null && wait_healthy "$fresh"; then
         printf '%s\n' 'Deployment healthy.'
@@ -144,12 +148,17 @@ main() {
     local operation=${SSH_ORIGINAL_COMMAND-} id
     case "$operation" in
         check) tower_docker version --format '{{.Server.Version}}' ;;
-        status|logs)
+        bridge-check)
+            /usr/bin/curl -fsS --max-time 5 --unix-socket /run/codex-unraid-smart/smart.sock \
+                http://localhost/v1/health ;;
+        status|logs|sample-status)
             id=$(container_id "$SERVICE") || return "$?"
             if [[ $operation == status ]]; then
                 tower_docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$id"
-            else
+            elif [[ $operation == logs ]]; then
                 tower_docker logs --tail 100 "$id"
+            else
+                tower_docker exec "$id" python -m smart_dashboard sample-status
             fi ;;
         rollback) rollback ;;
         *)

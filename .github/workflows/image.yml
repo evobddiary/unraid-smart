@@ -19,7 +19,15 @@ jobs:
       - name: Run local tests
         run: |
           bash -n tower/access.sh
+          bash -n tower/start-smart-bridge.sh
           python3 -B -m unittest discover -s tests -v
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Test the host SMART bridge
+        working-directory: tower/smart-bridge
+        run: go test ./...
       - name: Build and verify the isolated container
         shell: bash
         run: |

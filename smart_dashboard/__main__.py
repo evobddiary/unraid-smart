@@ -5,8 +5,10 @@ import sys
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from socketserver import ThreadingUnixStreamServer
+from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
+from .bridge import collect_periodically
 from .store import Store
 
 
@@ -58,10 +60,15 @@ def serve():
     with ThreadingUnixStreamServer(str(SOCKET), Dashboard) as server:
         server.store = store
         SOCKET.chmod(0o600)
+        Thread(target=collect_periodically, args=(store,), daemon=True).start()
         server.serve_forever()
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["health"]:
         sys.exit(health())
+    if sys.argv[1:] == ["sample-status"]:
+        store = Store(DATA / "smart.sqlite3")
+        print(json.dumps({"drives_with_samples": sum(bool(store.history(disk)) for disk in store.disks())}))
+        sys.exit(0)
     serve()
