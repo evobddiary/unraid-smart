@@ -1,0 +1,166 @@
+#!/bin/bash
+
+# Invoked by the forced command on the deployment key.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH LC_ALL=C
+umask 077
+
+CONFIG_FILE=/boot/config/codex-unraid-smart/repository
+LOCK_FILE=/run/codex-unraid-smart.lock
+SERVICE=unraid-smart-managed
+PREVIOUS=unraid-smart-managed-previous
+VOLUME=unraid-smart-managed-state
+LABEL=io.codex.unraid-smart.managed
+
+tower_docker() {
+    /usr/bin/env -i PATH="$PATH" HOME=/root LC_ALL=C \
+        /usr/bin/docker --host unix:///var/run/docker.sock "$@"
+}
+
+tower_lock() {
+    exec 9>"$LOCK_FILE" && /usr/bin/flock -n 9
+}
+
+tower_pause() {
+    sleep 2
+}
+
+reject() {
+    printf '%s\n' "$*" >&2
+    return 64
+}
+
+repository() {
+    local value
+    [[ -f $CONFIG_FILE ]] || return 1
+    value=$(< "$CONFIG_FILE")
+    [[ $value =~ ^ghcr\.io/[a-z0-9][a-z0-9-]*/[a-z0-9]+([._-][a-z0-9]+)*$ ]] || return 1
+    printf '%s\n' "$value"
+}
+
+# Report absent separately from a collision. All mutations use inspected IDs.
+container_id() {
+    local result
+    if ! result=$(tower_docker container inspect --format \
+        '{{.Id}} {{index .Config.Labels "io.codex.unraid-smart.managed"}}' "$1" 2>/dev/null); then
+        return 1
+    fi
+    if [[ $result =~ ^([a-f0-9]{64})\ v1$ ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    printf 'Refusing to touch an unrelated container named %s.\n' "$1" >&2
+    return 2
+}
+
+ensure_volume() {
+    local shape
+    if ! shape=$(tower_docker volume inspect --format \
+        '{{.Driver}} {{json .Options}} {{index .Labels "io.codex.unraid-smart.managed"}}' "$VOLUME" 2>/dev/null); then
+        tower_docker volume create --driver=local --label "$LABEL=v1" "$VOLUME" >/dev/null || return 1
+        shape=$(tower_docker volume inspect --format \
+            '{{.Driver}} {{json .Options}} {{index .Labels "io.codex.unraid-smart.managed"}}' "$VOLUME") || return 1
+    fi
+    [[ $shape == 'local null v1' || $shape == 'local {} v1' ]]
+}
+
+wait_healthy() {
+    local id=$1 attempt status
+    for ((attempt=0; attempt<30; attempt++)); do
+        status=$(tower_docker inspect --format \
+            '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id") || return 1
+        case "$status" in
+            healthy) return 0 ;;
+            starting) tower_pause ;;
+            *) return 1 ;;
+        esac
+    done
+    return 1
+}
+
+deploy() {
+    local digest=$1 repo image current='' previous='' fresh='' result
+    repo=$(repository) || { reject 'No valid image repository configured on Tower.'; return; }
+    image="$repo@$digest"
+    tower_lock || { reject 'Another deployment is in progress.'; return; }
+
+    current=$(container_id "$SERVICE") || { result=$?; [[ $result == 1 ]] || return "$result"; }
+    previous=$(container_id "$PREVIOUS") || { result=$?; [[ $result == 1 ]] || return "$result"; }
+    if [[ -z $current && -n $previous ]]; then
+        reject 'A previous deployment was interrupted. Run rollback first.'
+        return
+    fi
+
+    tower_docker pull "$image" || return 1
+    [[ $(tower_docker image inspect --format '{{len .Config.Volumes}}' "$image") == 0 ]] || {
+        reject 'The image must not declare additional volumes.'
+        return
+    }
+    ensure_volume || { reject 'The application volume is unavailable or has unexpected settings.'; return; }
+
+    if [[ -n $current ]]; then
+        # Stop any previous instance before sharing application state.
+        if [[ -n $previous ]]; then tower_docker rm "$previous" || return 1; fi
+        tower_docker stop "$current" || return 1
+        if ! tower_docker rename "$current" "$PREVIOUS"; then
+            tower_docker start "$current" || return 1
+            return 1
+        fi
+    fi
+
+    if fresh=$(tower_docker create --name="$SERVICE" --label "$LABEL=v1" \
+        --network=none --cap-drop=ALL --read-only --user=10001:10001 \
+        --security-opt=no-new-privileges --pids-limit=128 --memory=256m --cpus=1 \
+        --log-opt max-size=5m --log-opt max-file=2 \
+        --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+        --mount "type=volume,source=$VOLUME,target=/data" "$image") &&
+        [[ $fresh =~ ^[a-f0-9]{64}$ ]] &&
+        tower_docker start "$fresh" >/dev/null && wait_healthy "$fresh"; then
+        printf '%s\n' 'Deployment healthy.'
+        return 0
+    fi
+
+    printf '%s\n' 'Candidate failed its health check.' >&2
+    if [[ $fresh =~ ^[a-f0-9]{64}$ ]]; then
+        tower_docker logs --tail 60 "$fresh" >&2
+        tower_docker rm -f "$fresh" || return 1
+    fi
+    if [[ -n $current ]]; then
+        tower_docker rename "$current" "$SERVICE" && tower_docker start "$current" || return 1
+    fi
+    return 1
+}
+
+rollback() {
+    local current='' previous result
+    tower_lock || return 1
+    previous=$(container_id "$PREVIOUS") || return 1
+    current=$(container_id "$SERVICE") || { result=$?; [[ $result == 1 ]] || return "$result"; }
+    if [[ -n $current ]]; then tower_docker rm -f "$current" || return 1; fi
+    tower_docker rename "$previous" "$SERVICE" && tower_docker start "$previous" && wait_healthy "$previous"
+}
+
+main() {
+    local operation=${SSH_ORIGINAL_COMMAND-} id
+    case "$operation" in
+        check) tower_docker version --format '{{.Server.Version}}' ;;
+        status|logs)
+            id=$(container_id "$SERVICE") || return "$?"
+            if [[ $operation == status ]]; then
+                tower_docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$id"
+            else
+                tower_docker logs --tail 100 "$id"
+            fi ;;
+        rollback) rollback ;;
+        *)
+            if [[ $operation =~ ^deploy\ (sha256:[a-f0-9]{64})$ ]]; then
+                deploy "${BASH_REMATCH[1]}"
+            else
+                reject 'Command not permitted.'
+            fi ;;
+    esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main
+fi
