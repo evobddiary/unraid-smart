@@ -170,6 +170,31 @@ rollback() {
     tower_docker rename "$previous" "$SERVICE" && tower_docker start "$previous" && wait_healthy "$previous"
 }
 
+dashboard() {
+    local route=$1 serial=${2-} id
+    id=$(container_id "$SERVICE") || return "$?"
+    tower_docker exec -i --user 10001:10001 "$id" python - "$route" "$serial" <<'PY'
+import sys
+from pathlib import Path
+from urllib.parse import urlencode
+
+from smart_dashboard.bridge import UnixHTTPConnection
+
+route, serial = sys.argv[1:]
+if serial:
+    route += "?" + urlencode({"serial": serial})
+client = UnixHTTPConnection(Path("/data/dashboard.sock"))
+try:
+    client.request("GET", route)
+    response = client.getresponse()
+    if response.status != 200:
+        sys.exit(f"Dashboard returned HTTP {response.status}.")
+    sys.stdout.buffer.write(response.read())
+finally:
+    client.close()
+PY
+}
+
 main() {
     local operation=${SSH_ORIGINAL_COMMAND-} id
     case "$operation" in
@@ -177,6 +202,8 @@ main() {
         bridge-check)
             /usr/bin/curl -fsS --max-time 5 --unix-socket /run/codex-unraid-smart/smart.sock \
                 http://localhost/v1/health ;;
+        dashboard-page) dashboard / ;;
+        dashboard-history) dashboard /api/history ;;
         status|logs|sample-status)
             id=$(container_id "$SERVICE") || return "$?"
             if [[ $operation == status ]]; then
@@ -190,6 +217,8 @@ main() {
         *)
             if [[ $operation =~ ^deploy\ (sha256:[a-f0-9]{64})$ ]]; then
                 deploy "${BASH_REMATCH[1]}"
+            elif [[ $operation =~ ^dashboard-history\ ([a-zA-Z0-9._:+-]{1,128})$ ]]; then
+                dashboard /api/history "${BASH_REMATCH[1]}"
             else
                 reject 'Command not permitted.'
             fi ;;

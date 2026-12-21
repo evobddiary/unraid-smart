@@ -141,6 +141,16 @@ class TowerAccessTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(any(call.startswith(("create ", "stop ")) for call in calls))
 
+    def test_dashboard_only_executes_fixed_get_against_managed_container(self):
+        current = "b" * 64
+        for request, route in (("dashboard-page", "/ "), ("dashboard-history WD-a", "/api/history WD-a")):
+            result, calls = self.run_access(request, CURRENT=current)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls[-1], "exec -i --user 10001:10001 " + current + " python - " + route)
+        result, calls = self.run_access("dashboard-history WD-a; id", CURRENT=current)
+        self.assertEqual(result.returncode, 64)
+        self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
