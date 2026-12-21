@@ -6,6 +6,7 @@ export PATH LC_ALL=C
 umask 077
 
 CONFIG_FILE=/boot/config/codex-unraid-smart/repository
+DIRECT_FILE=/boot/config/codex-unraid-smart/direct-read-disk
 LOCK_FILE=/run/codex-unraid-smart.lock
 SERVICE=unraid-smart-managed
 PREVIOUS=unraid-smart-managed-previous
@@ -23,6 +24,22 @@ tower_lock() {
 
 tower_pause() {
     sleep 2
+}
+
+tower_identity() {
+    /usr/sbin/smartctl -d sat -i "$1" | awk '/^Serial Number[[:space:]]*:/ {sub(/^[^:]*:[[:space:]]*/, ""); print}'
+}
+
+direct_options() {
+    local -a allowed=()
+    local target
+    mapfile -t allowed < "$DIRECT_FILE" || return 1
+    [[ ${#allowed[@]} == 2 && ${allowed[0]} =~ ^/dev/disk/by-id/ata-[a-zA-Z0-9._:+-]+$ &&
+       ! ${allowed[0]} =~ -part[0-9]+$ && ${allowed[1]} =~ ^[a-zA-Z0-9._:+-]{1,128}$ ]] || return 1
+    target=$(/usr/bin/readlink -f -- "${allowed[0]}") || return 1
+    [[ $target =~ ^/dev/sd[a-z]+$ && -b $target ]] || return 1
+    [[ $(tower_identity "$target") == "${allowed[1]}" ]] || return 1
+    printf '%s\n' "${allowed[0]}" "${allowed[1]}"
 }
 
 reject() {
@@ -80,7 +97,8 @@ wait_healthy() {
 
 deploy() {
     local digest=$1 repo image current='' previous='' fresh='' result
-    local -a bridge_mount=()
+    local approved
+    local -a mode=(--user=10001:10001)
     repo=$(repository) || { reject 'No valid image repository configured on Tower.'; return; }
     image="$repo@$digest"
     tower_lock || { reject 'Another deployment is in progress.'; return; }
@@ -98,8 +116,16 @@ deploy() {
         return
     }
     ensure_volume || { reject 'The application volume is unavailable or has unexpected settings.'; return; }
-    if [[ -S /run/codex-unraid-smart/smart.sock ]]; then
-        bridge_mount=(--mount type=bind,source=/run/codex-unraid-smart,target=/run/tower-smart,readonly)
+    if [[ -e $DIRECT_FILE ]]; then
+        approved=$(direct_options) || { reject 'The direct disk is unavailable or does not match its approved serial.'; return; }
+        [[ $(tower_docker image inspect --format '{{index .Config.Labels "io.codex.unraid-smart.direct-reader"}}' "$image") == v1 ]] || {
+            reject 'This image does not declare support for direct SMART reading.'
+            return
+        }
+        mode=(--user=0:0 --cap-add=SYS_RAWIO --cap-add=SETUID --cap-add=SETGID
+              "--device=${approved%%$'\n'*}:/dev/smart-disk:r" "--env=SMART_DIRECT_SERIAL=${approved#*$'\n'}")
+    elif [[ -S /run/codex-unraid-smart/smart.sock ]]; then
+        mode+=(--mount type=bind,source=/run/codex-unraid-smart,target=/run/tower-smart,readonly)
     fi
 
     if [[ -n $current ]]; then
@@ -113,11 +139,11 @@ deploy() {
     fi
 
     if fresh=$(tower_docker create --name="$SERVICE" --label "$LABEL=v1" \
-        --network=none --cap-drop=ALL --read-only --user=10001:10001 \
+        --network=none --cap-drop=ALL --read-only \
         --security-opt=no-new-privileges --pids-limit=128 --memory=256m --cpus=1 \
         --log-opt max-size=5m --log-opt max-file=2 \
         --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
-        --mount "type=volume,source=$VOLUME,target=/data" "${bridge_mount[@]}" "$image") &&
+        --mount "type=volume,source=$VOLUME,target=/data" "${mode[@]}" "$image") &&
         [[ $fresh =~ ^[a-f0-9]{64}$ ]] &&
         tower_docker start "$fresh" >/dev/null && wait_healthy "$fresh"; then
         printf '%s\n' 'Deployment healthy.'
@@ -158,7 +184,7 @@ main() {
             elif [[ $operation == logs ]]; then
                 tower_docker logs --tail 100 "$id"
             else
-                tower_docker exec "$id" python -m smart_dashboard sample-status
+                tower_docker exec --user 10001:10001 "$id" python -m smart_dashboard sample-status
             fi ;;
         rollback) rollback ;;
         *)

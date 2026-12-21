@@ -12,9 +12,17 @@ DIGEST = "sha256:" + "a" * 64
 FAKE = r"""
 source "$1" || exit 99
 CONFIG_FILE="$2/repository"
+DIRECT_FILE="$2/direct"
 LOCK_FILE="$2/lock"
 tower_lock() { return "${LOCK_FAIL:-0}"; }
 tower_pause() { :; }
+direct_options() {
+    if [[ ${DISK_MODE:-} == approved ]]; then
+        printf '%s\n' /dev/disk/by-id/ata-test DISK-1
+    else
+        return 1
+    fi
+}
 tower_docker() {
     printf '%s\n' "$*" >> "$TRACE"
     case "$1 $2" in
@@ -28,7 +36,8 @@ tower_docker() {
                 *) return 1 ;;
             esac ;;
         'inspect --format') echo "${HEALTH:-healthy}" ;;
-        'image inspect') echo 0 ;;
+        'image inspect')
+            if [[ $4 == *direct-reader* ]]; then echo "${IMAGE_MODE:-v1}"; else echo 0; fi ;;
         'volume inspect') echo "${VOLUME_SHAPE:-local null v1}" ;;
         *) if [[ $1 == create ]]; then printf '%064d\n' 1; fi ;;
     esac
@@ -44,6 +53,8 @@ class TowerAccessTest(unittest.TestCase):
             trace = path / "trace"
             if repository is not None:
                 (path / "repository").write_text(repository + "\n")
+            if "DISK_MODE" in overrides:
+                (path / "direct").touch()
             env = dict(os.environ, SSH_ORIGINAL_COMMAND=command, TRACE=str(trace), **overrides)
             result = subprocess.run(
                 ["bash", "-c", FAKE, "test", str(SCRIPT), directory],
@@ -112,6 +123,23 @@ class TowerAccessTest(unittest.TestCase):
         self.assertIn("rename " + current + " unraid-smart-managed-previous", calls)
         self.assertIn("rename " + current + " unraid-smart-managed", calls)
         self.assertEqual(calls[-1], "start " + current)
+
+    def test_direct_mode_exposes_only_approved_disk_read_only(self):
+        result, calls = self.run_access("deploy " + DIGEST, DISK_MODE="approved")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run = next(call for call in calls if call.startswith("create ")).split()
+        self.assertEqual([arg for arg in run if arg.startswith("--device=")],
+                         ["--device=/dev/disk/by-id/ata-test:/dev/smart-disk:r"])
+        self.assertIn("--cap-add=SYS_RAWIO", run)
+        self.assertIn("--env=SMART_DIRECT_SERIAL=DISK-1", run)
+        self.assertNotIn("--privileged", run)
+
+    def test_direct_mode_refuses_unapproved_disk_and_old_image(self):
+        for options in ({"DISK_MODE": "mismatch"}, {"DISK_MODE": "approved", "IMAGE_MODE": "old"}):
+            with self.subTest(options=options):
+                result, calls = self.run_access("deploy " + DIGEST, CURRENT="b" * 64, **options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any(call.startswith(("create ", "stop ")) for call in calls))
 
 
 if __name__ == "__main__":

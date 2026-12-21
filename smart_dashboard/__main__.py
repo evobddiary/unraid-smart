@@ -9,6 +9,7 @@ from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
 from .bridge import collect_periodically
+from .direct import DASHBOARD_ID
 from .store import Store
 
 
@@ -43,6 +44,10 @@ class Dashboard(BaseHTTPRequestHandler):
 
 
 def health():
+    if os.geteuid() == 0:
+        os.setgroups([])
+        os.setgid(DASHBOARD_ID)
+        os.setuid(DASHBOARD_ID)
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(3)
         connection.connect(str(SOCKET))
@@ -50,9 +55,22 @@ def health():
         return 0 if connection.makefile("rb").readline().split()[1:2] == [b"200"] else 1
 
 
-def serve():
+def record_direct_sample(store, line):
+    sample = json.loads(line)
+    report = sample["report"]
+    store.record(report["serial_number"], report, sample["collected"])
+
+
+def consume_direct_samples(store):
+    for line in sys.stdin:
+        record_direct_sample(store, line)
+
+
+def serve(direct=False):
     DATA.mkdir(parents=True, exist_ok=True)
     store = Store(DATA / "smart.sqlite3")
+    if direct:
+        record_direct_sample(store, sys.stdin.readline())
     if SOCKET.exists():
         if not SOCKET.is_socket():
             raise RuntimeError("The dashboard socket path is occupied.")
@@ -60,7 +78,8 @@ def serve():
     with ThreadingUnixStreamServer(str(SOCKET), Dashboard) as server:
         server.store = store
         SOCKET.chmod(0o600)
-        Thread(target=collect_periodically, args=(store,), daemon=True).start()
+        reader = consume_direct_samples if direct else collect_periodically
+        Thread(target=reader, args=(store,), daemon=True).start()
         server.serve_forever()
 
 
@@ -71,4 +90,4 @@ if __name__ == "__main__":
         store = Store(DATA / "smart.sqlite3")
         print(json.dumps({"drives_with_samples": sum(bool(store.history(disk)) for disk in store.disks())}))
         sys.exit(0)
-    serve()
+    serve(direct=sys.argv[1:] == ["stdin-samples"])
