@@ -1,29 +1,34 @@
 ---
 name: unraid-container
-description: Use when packaging a Docker application for Unraid or iterating on a container deployment on an Unraid server. Covers image builds, registry publication, restricted host access, deployment checks, and rollback.
+description: Use when someone wants a new Unraid Docker app, a WebUI or Docker template for an existing app, a Git-to-registry-to-Unraid development loop, or help with an Unraid container that fails after update.
 ---
 
-# Build and deploy an Unraid container
+# Develop and ship an Unraid Docker app
 
-## Establish the deployment target
+Carry the app through its normal user entry point. A green build establishes that an image passed CI. A live check establishes that the deployed version delivers the requested behavior on Unraid.
 
-- Identify the Unraid host and version, container name, CPU architecture, image repository, persistent application data, and the intended entry point in the Unraid GUI or CLI. Confirm which existing services the task may touch.
-- Confirm registry ownership, write permission, and visibility before publishing. The Git repository owner can differ from the authenticated account. Confirm package visibility separately. For GHCR, let GitHub Actions publish with its repository token. A host that needs private images receives pull-only credentials.
-- Keep server addresses, keys, flash configuration, disk serials, SMART reports, and persistent application data out of image build context and Git history.
+## 1. Establish the target and acceptance check
 
-## Choose the installation mechanism
+- Identify the app, UI language, Unraid version and CPU architecture, container name, desired URL and network audience, and the paths that must survive replacement. Derive a concrete acceptance check from the request, such as saving a setting, refreshing the page, and observing the scheduled job use it.
+- Reuse the repository, workflow and installation method already in use. For a new app, initialize Git with a Dockerfile, focused exclude rules for Git and Docker, runnable tests, and setup and recovery instructions. Create or connect the requested remote through the Git provider or its CLI when authorized. Preserve the chosen visibility and target branch. A public remote permits anonymous reads and still requires authorized writes.
+- Choose one installation owner. Use an Unraid Docker XML template for GUI-managed installation and updates. Use the existing scoped deployment mechanism for automatic iteration on a particular NAS. Read [deployment and release details](references/deployment.md) for either route, private images, or troubleshooting.
+- Ordinary apps use container networking and explicit application storage. If the feature actually needs a physical device or host-only operation, read [hardware and host access](references/hardware.md) before selecting permissions.
 
-- Package with a Dockerfile, explicit image version, health check, and documented persistent data mount. Use an Unraid XML template when installation and updates will be managed through the Unraid Docker GUI. Use a scoped deployment command for an automated test loop.
-- On a production Unraid host, prefer a dedicated SSH key with an owner-controlled forced command. Verify the host fingerprint from the local console before using the key. Test one permitted operation and an innocuous forbidden command before any mutation.
-- Keep the authorized command, container ownership labels, image repository, runtime parameters, and privileged capabilities under the host administrator's control. Limit a deployment identity to a single application. Keep arbitrary Docker commands and the Docker socket outside the app.
-- If an app needs disk management, expose the required operations through a small, separately reviewed host service. For SMART, identify allowlisted physical devices, constrain the accepted operations, and defer writes to test state when the array or device is already busy. Use fixtures to exercise the loop without starting a physical test at every deployment.
+## 2. Implement the app and WebUI
 
-## Iterate until verified
+- Implement the principal action through the app and UI. A usable first version typically needs the current state, the controls the user requested, and feedback after a save or failure. For background jobs, show useful times or recent outcomes when they help explain what the service did. Keep activity bounded and prevent credentials, raw command output, and sensitive inputs from appearing in the browser or logs.
+- Keep the image replaceable. Run the app as a non-root identity where feasible. Give it a dedicated persistent directory for settings and records, with ownership compatible with that identity. For Unraid, an app-specific path under the `appdata` share makes it easy to include in the user's backup policy. If using a Docker named volume, document how it is backed up and restored. Keep secrets in the runtime and out of Git and the build context.
+- Validate mutable settings on the server. Use a transaction or an atomic same-directory file replacement and preserve compatibility with existing state. For scheduled work, choose elapsed or calendar time intentionally, document timezone, overlap and restart behavior, and test with a controllable clock or fixture. Use a safe fixture or dry run when the real operation has side effects.
+- Serve a WebUI on the configured container port and publish it only on the approved host interface and port. For bridge networking the app generally listens on all container interfaces, while the host-side bind controls exposure. Treat the browser-facing URL, internal readiness, and real job readiness as distinct checks. For write controls use appropriate authentication and request protections for the intended audience. LAN binding alone does not authenticate users.
 
-1. Reproduce the issue or feature locally. Test with representative fixtures, persistence across restart, and relevant failure paths.
-2. Build for the host architecture. Smoke-test the image with the same user, mount, capability, and network restrictions as the target environment.
-3. Publish and record the immutable image digest. Deploy that digest using the configured installation mechanism. Serialize deployments that share a container or persistent state.
-4. Read the actual container state, logs, health check, and one user-visible outcome relevant to the change. Verify persistence after a deliberate restart when the feature depends on it.
-5. On failure, preserve diagnostics and return to the last known working image or stop the candidate. Keep a database backup or use compatible migrations when rollback shares persistent data. Adjust one cause, rebuild, and repeat within the authorized target.
+## 3. Build, publish and deploy
 
-Separate unit-test, image-build, live-deployment, and hardware-test evidence when reporting the result. Name external blockers such as missing registry permissions, unavailable host access, or a required physical test window.
+1. **Verify locally.** Run targeted tests and smoke-test the built image with the production UID, mount permissions and network shape. Check that the normal UI flow works and settings survive process or container replacement where relevant. On an ARM development machine, explicitly build or select the target NAS platform and exercise it in CI if local Docker cannot run it.
+2. **Publish the tested commit.** Use the authorized Git credentials and workflow. Verify the commit on the remote, then follow that commit's CI run to completion. Confirm the registry entry, platform and immutable digest. Verify a pull using the same access mode the NAS will use.
+3. **Deploy the tested digest.** Use the selected owner and existing authorization. Retain the last working image and runtime settings. Preserve a data backup when a migration prevents rollback to the previous image. Keep the existing app volume and serialize deployments that use it.
+4. **Verify live.** Confirm the running image and health, read the relevant diagnostics, and check the published endpoint from the intended client. Exercise a user-visible action and verify the outcome or persisted state. Verify scheduled work with a safe job, fixture, or real run at an authorized time. Restrict production tests to the scope the user authorized.
+5. **Recover and iterate.** Diagnose the failing layer from evidence. For an unhealthy candidate, restore the previous healthy version when rollback is safe, or use the planned recovery route. Correct the cause, retest, and repeat within the authorized scope. Report concrete blockers and checks that remain unverified.
+
+## 4. Hand off a usable installation
+
+Give the user the WebUI URL or Docker menu entry, where persistent data lives and how it is backed up, and the release or digest that was verified. Distinguish local tests, CI publication, NAS deployment, and live feature checks. For a reusable delivery include the install or template source and the steps for updating or reverting. Keep any administrative one-time setup specific to that server and application.
