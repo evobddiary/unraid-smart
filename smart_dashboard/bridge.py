@@ -4,6 +4,7 @@ import logging
 import socket
 import time
 from pathlib import Path
+from threading import Event
 from urllib.parse import urlencode
 
 
@@ -48,13 +49,22 @@ def collect_once(store, path=SOCKET, request=fetch):
     return total
 
 
-def collect_periodically(store, path=SOCKET):
+def collect_periodically(store, path=SOCKET, changed=None):
+    changed = Event() if changed is None else changed
+    last_attempt = None
     while True:
+        changed.clear()
+        if last_attempt is not None:
+            delay = last_attempt + 60 * store.interval_minutes() - time.monotonic()
+            if delay > 0:
+                changed.wait(delay)
+                continue
         try:
             if path.is_socket():
+                last_attempt = time.monotonic()
                 collect_once(store, path)
-                time.sleep(3600)
                 continue
         except (OSError, ValueError, http.client.HTTPException):
             logging.warning("SMART bridge was unavailable.")
+        last_attempt = None
         time.sleep(60)

@@ -7,6 +7,13 @@ from zoneinfo import ZoneInfo
 
 
 ATA_METRICS = {5: "reallocated", 197: "pending", 198: "uncorrectable", 199: "crc_errors"}
+DEFAULT_INTERVAL = 60
+MIN_INTERVAL = 5
+MAX_INTERVAL = 1440
+
+
+def valid_interval(minutes):
+    return type(minutes) is int and MIN_INTERVAL <= minutes <= MAX_INTERVAL
 
 
 def metrics(report):
@@ -41,6 +48,9 @@ class Store:
                     state TEXT NOT NULL, finished INTEGER,
                     UNIQUE (serial, kind, local_date)
                 );
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY, value INTEGER NOT NULL
+                );
             """)
 
     @contextmanager
@@ -57,6 +67,17 @@ class Store:
         with self.connect() as db:
             db.execute("INSERT OR REPLACE INTO samples VALUES (?, ?, ?)",
                        (serial, int(collected), json.dumps(metrics(report))))
+
+    def interval_minutes(self):
+        with self.connect() as db:
+            row = db.execute("SELECT value FROM settings WHERE key = 'interval_minutes'").fetchone()
+        return row[0] if row and valid_interval(row[0]) else DEFAULT_INTERVAL
+
+    def set_interval(self, minutes):
+        if not valid_interval(minutes):
+            raise ValueError("Invalid collection interval.")
+        with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO settings VALUES ('interval_minutes', ?)", (minutes,))
 
     def history(self, serial):
         with self.connect() as db:

@@ -13,6 +13,7 @@ FAKE = r"""
 source "$1" || exit 99
 CONFIG_FILE="$2/repository"
 DIRECT_FILE="$2/direct"
+DASHBOARD_FILE="$2/dashboard-listen"
 LOCK_FILE="$2/lock"
 tower_lock() { return "${LOCK_FAIL:-0}"; }
 tower_pause() { :; }
@@ -37,7 +38,11 @@ tower_docker() {
             esac ;;
         'inspect --format') echo "${HEALTH:-healthy}" ;;
         'image inspect')
-            if [[ $4 == *direct-reader* ]]; then echo "${IMAGE_MODE:-v1}"; else echo 0; fi ;;
+            case "$4" in
+                *direct-reader*) echo "${IMAGE_MODE:-v1}" ;;
+                *web-ui*) echo "${WEB_MODE:-v1}" ;;
+                *) echo 0 ;;
+            esac ;;
         'volume inspect') echo "${VOLUME_SHAPE:-local null v1}" ;;
         *) if [[ $1 == create ]]; then printf '%064d\n' 1; fi ;;
     esac
@@ -47,7 +52,7 @@ main
 
 
 class TowerAccessTest(unittest.TestCase):
-    def run_access(self, command, repository="ghcr.io/example/unraid-smart", **overrides):
+    def run_access(self, command, repository="ghcr.io/example/unraid-smart", dashboard=None, **overrides):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             trace = path / "trace"
@@ -55,6 +60,8 @@ class TowerAccessTest(unittest.TestCase):
                 (path / "repository").write_text(repository + "\n")
             if "DISK_MODE" in overrides:
                 (path / "direct").touch()
+            if dashboard is not None:
+                (path / "dashboard-listen").write_text(dashboard + "\n")
             env = dict(os.environ, SSH_ORIGINAL_COMMAND=command, TRACE=str(trace), **overrides)
             result = subprocess.run(
                 ["bash", "-c", FAKE, "test", str(SCRIPT), directory],
@@ -100,6 +107,25 @@ class TowerAccessTest(unittest.TestCase):
         result, calls = self.run_access("deploy " + DIGEST, LOCK_FAIL="1")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(calls, [])
+
+    def test_dashboard_publishes_only_the_explicit_private_address(self):
+        result, calls = self.run_access("deploy " + DIGEST, dashboard="192.168.1.19", DISK_MODE="approved")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run = next(call for call in calls if call.startswith("create ")).split()
+        self.assertIn("--network=bridge", run)
+        self.assertIn("--publish=192.168.1.19:8780:8080", run)
+        self.assertIn("--env=SMART_WEB_HOST=192.168.1.19:8780", run)
+        self.assertIn("--label=net.unraid.docker.webui=http://192.168.1.19:8780/", run)
+        self.assertIn("--device=/dev/disk/by-id/ata-test:/dev/smart-disk:r", run)
+        for invalid in ("0.0.0.0", "127.0.0.1", "8.8.8.8", "192.168.1.300", "192.168.1.019", "192.168.1.19\nextra"):
+            result, calls = self.run_access("deploy " + DIGEST, dashboard=invalid)
+            self.assertEqual(result.returncode, 64, result.stderr)
+            self.assertEqual(calls, [])
+
+    def test_dashboard_policy_does_not_replace_container_with_old_image(self):
+        result, calls = self.run_access("deploy " + DIGEST, dashboard="192.168.1.19", WEB_MODE="old", CURRENT="b" * 64)
+        self.assertEqual(result.returncode, 64, result.stderr)
+        self.assertFalse(any(call.startswith(("create ", "stop ")) for call in calls))
 
     def test_failed_first_deployment_removes_only_the_new_container(self):
         result, calls = self.run_access("deploy " + DIGEST, HEALTH="unhealthy")

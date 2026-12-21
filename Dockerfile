@@ -2,7 +2,7 @@ FROM python:3.13-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY smart_dashboard /app/smart_dashboard
-LABEL io.codex.unraid-smart.direct-reader=v1
+LABEL io.codex.unraid-smart.direct-reader=v1 io.codex.unraid-smart.web-ui=v1
 RUN apt-get update \
     && apt-get install -y --no-install-recommends smartmontools tzdata \
     && rm -rf /var/lib/apt/lists/* \

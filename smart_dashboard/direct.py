@@ -1,9 +1,12 @@
 import json
 import os
+import selectors
 import signal
 import subprocess
 import sys
 import time
+
+from .store import DEFAULT_INTERVAL, valid_interval
 
 
 DEVICE = "/dev/smart-disk"
@@ -35,13 +38,43 @@ def write_sample(pipe, report):
     pipe.flush()
 
 
+def collect(child, expected_serial, last_attempt):
+    minutes = DEFAULT_INTERVAL
+    pending = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(child.stdout, selectors.EVENT_READ)
+        while True:
+            delay = max(0, last_attempt + minutes * 60 - time.monotonic())
+            if selector.select(delay):
+                chunk = os.read(child.stdout.fileno(), 4096)
+                if not chunk:
+                    return child.wait()
+                pending.extend(chunk)
+                complete = len(pending) // 2 * 2
+                for offset in range(0, complete, 2):
+                    requested = int.from_bytes(pending[offset:offset + 2], "big")
+                    if valid_interval(requested):
+                        minutes = requested
+                del pending[:complete]
+                continue
+            last_attempt = time.monotonic()
+            try:
+                report = read_report(expected_serial)
+            except (DirectReadError, subprocess.TimeoutExpired, OSError) as error:
+                print(f"SMART sample unavailable: {error}", file=sys.stderr)
+                continue
+            write_sample(child.stdin, report)
+
+
 def supervise(expected_serial):
+    last_attempt = time.monotonic()
     first_report = read_report(expected_serial)
     child_env = dict(os.environ)
     child_env.pop("SMART_DIRECT_SERIAL", None)
     with subprocess.Popen(
         [sys.executable, "-m", "smart_dashboard", "stdin-samples"],
-        stdin=subprocess.PIPE, text=True, user=DASHBOARD_ID, group=DASHBOARD_ID, extra_groups=[],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        user=DASHBOARD_ID, group=DASHBOARD_ID, extra_groups=[],
         env=child_env,
     ) as child:
         def terminate(_signal, _frame):
@@ -50,17 +83,7 @@ def supervise(expected_serial):
         signal.signal(signal.SIGTERM, terminate)
         signal.signal(signal.SIGINT, terminate)
         write_sample(child.stdin, first_report)
-        interval = 3600
-        while True:
-            try:
-                return child.wait(timeout=interval)
-            except subprocess.TimeoutExpired:
-                try:
-                    write_sample(child.stdin, read_report(expected_serial))
-                    interval = 3600
-                except (DirectReadError, subprocess.TimeoutExpired, OSError) as error:
-                    print(f"SMART sample unavailable: {error}", file=sys.stderr)
-                    interval = 300
+        return collect(child, expected_serial, last_attempt)
 
 
 if __name__ == "__main__":

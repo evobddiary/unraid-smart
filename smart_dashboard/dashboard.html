@@ -5,92 +5,181 @@
 <title>SMART History</title>
 <style>
   :root { color-scheme: dark; font: 16px system-ui; background: #10191e; color: #edf4f2; }
-  body { max-width: 860px; padding: 32px 20px; margin: auto; }
-  select, section { background: #18262c; border: 1px solid #385057; border-radius: 8px; padding: 12px; }
-  select { font: inherit; color: inherit; margin-right: 12px; }
-  section { margin: 20px 0; }
-  canvas { width: 100%; height: auto; }
+  [hidden] { display: none !important; }
+  body { max-width: 860px; padding: 28px 20px; margin: auto; }
+  h1 { margin: 0 0 20px; }
+  h2 { font-size: 1.1rem; margin: 0; }
+  select, input, button { font: inherit; color: inherit; border: 1px solid #536a71;
+    border-radius: 6px; background: #18262c; padding: 8px; }
+  input { width: 6ch; }
+  button { background: #78dfc1; color: #10191e; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: default; }
+  form, .drive { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 16px 0; }
+  p { color: #b2c7c8; }
+  .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 16px; }
+  section { min-width: 0; background: #18262c; border: 1px solid #385057; border-radius: 8px; padding: 16px; }
+  output { display: block; font-size: 1.5rem; margin: 8px 0; }
+  canvas { display: block; width: 100%; height: auto; }
+  #self-tests { margin-top: 20px; }
   td, th { text-align: left; padding: 8px 14px; }
 </style>
 <h1>SMART History</h1>
-<label for="disk">Drive</label> <select id="disk"></select>
-<label for="metric">Metric</label> <select id="metric"></select>
-<section>
-  <p id="status" role="status"></p>
-  <canvas id="chart" width="800" height="250" aria-label="SMART metric over time"></canvas>
-</section>
-<h2>SMART Self-tests</h2>
-<table>
-  <thead><tr><th>Test</th><th>Result</th><th>Started</th></tr></thead>
-  <tbody id="results"></tbody>
-</table>
+<div class="drive"><label for="disk">Drive</label> <select id="disk"></select></div>
+<form id="settings" hidden>
+  <label for="interval">Read every</label>
+  <input id="interval" type="number" min="5" max="1440" step="1" required disabled>
+  <span>minutes</span>
+  <button id="save" type="submit" disabled>Save</button>
+</form>
+<p id="settings-status" role="status" hidden></p>
+<p id="status" role="status"></p>
+<div class="charts">
+  <section>
+    <h2>Temperature</h2>
+    <output id="temperature-value"></output>
+    <canvas id="temperature-chart" width="420" height="180" role="img"></canvas>
+  </section>
+  <section>
+    <h2>Reallocated sectors</h2>
+    <output id="reallocated-value"></output>
+    <canvas id="reallocated-chart" width="420" height="180" role="img"></canvas>
+  </section>
+</div>
+<div id="self-tests" hidden>
+  <h2>SMART Self-tests</h2>
+  <table>
+    <thead><tr><th>Test</th><th>Result</th><th>Started</th></tr></thead>
+    <tbody id="results"></tbody>
+  </table>
+</div>
 <script>
   const disk = document.querySelector('#disk');
-  const metric = document.querySelector('#metric');
   const status = document.querySelector('#status');
-  const chart = document.querySelector('#chart');
-  const results = document.querySelector('#results');
-  const names = {temperature:'Temperature (°C)', reallocated:'Reallocated sectors',
-    pending:'Pending sectors', uncorrectable:'Uncorrectable sectors', crc_errors:'CRC errors',
-    media_errors:'Media errors', percentage_used:'Life used (%)', power_on_hours:'Power-on hours'};
-  const testNames = {short:'Short', long:'Extended'};
-  const stateNames = {claimed:'Queued', passed:'Passed', failed:'Failed', deferred:'Deferred',
-    unsupported:'Unsupported', interrupted:'Interrupted'};
-  let history = [];
+  const settings = document.querySelector('#settings');
+  const interval = document.querySelector('#interval');
+  const save = document.querySelector('#save');
+  const settingsStatus = document.querySelector('#settings-status');
+  const shortTime = new Intl.DateTimeFormat(undefined, {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'});
+  const testNames = {short: 'Short', long: 'Extended'};
+  const stateNames = {claimed: 'Queued', passed: 'Passed', failed: 'Failed', deferred: 'Deferred',
+    unsupported: 'Unsupported', interrupted: 'Interrupted'};
+  let requestNumber = 0;
 
-  function draw() {
-    const points = history.filter(point => Number.isFinite(point.metrics[metric.value]));
+  function draw(history, metric, name, unit) {
+    const chart = document.querySelector('#' + metric + '-chart');
+    const value = document.querySelector('#' + metric + '-value');
+    const points = history.filter(point => Number.isFinite(point.metrics[metric]));
     const context = chart.getContext('2d');
     context.clearRect(0, 0, chart.width, chart.height);
-    if (!points.length) return;
-    const values = points.map(point => point.metrics[metric.value]);
+    chart.hidden = !points.length;
+    if (!points.length) {
+      value.textContent = 'No data';
+      return;
+    }
+    const values = points.map(point => point.metrics[metric]);
     const low = Math.min(...values), high = Math.max(...values);
     const first = points[0].collected, last = points[points.length - 1].collected;
-    context.font = '14px system-ui';
+    value.textContent = values[values.length - 1] + unit;
+    chart.setAttribute('aria-label', name + ' over time. Range ' + low + unit + ' to ' + high + unit + '.');
+    context.font = '13px system-ui';
     context.fillStyle = '#b2c7c8';
-    context.fillText(String(high), 8, 24);
-    context.fillText(String(low), 8, 212);
-    context.fillText(new Date(first * 1000).toLocaleDateString('en-GB'), 72, 240);
-    context.textAlign = 'right';
-    context.fillText(new Date(last * 1000).toLocaleDateString('en-GB'), 770, 240);
-    context.textAlign = 'left';
+    context.fillText(String(high), 2, high === low ? 79 : 22);
+    if (high !== low) context.fillText(String(low), 2, 136);
+    context.fillText(shortTime.format(first * 1000), 42, 166);
+    if (last !== first) {
+      context.textAlign = 'right';
+      context.fillText(shortTime.format(last * 1000), 404, 166);
+      context.textAlign = 'left';
+    }
     context.strokeStyle = '#78dfc1';
-    context.lineWidth = 3;
+    context.lineWidth = 2;
     context.beginPath();
     points.forEach((point, index) => {
-      const x = last === first ? 420 : 72 + 698 * (point.collected - first) / (last - first);
-      const y = high === low ? 118 : 210 - 186 * (values[index] - low) / (high - low);
+      const x = last === first ? 223 : 42 + 362 * (point.collected - first) / (last - first);
+      const y = high === low ? 76 : 132 - 114 * (values[index] - low) / (high - low);
       if (index === 0) context.moveTo(x, y); else context.lineTo(x, y);
-      if (points.length === 1) { context.moveTo(x + 4, y); context.arc(x, y, 4, 0, 2 * Math.PI); }
+      if (points.length === 1) {
+        context.moveTo(x + 4, y);
+        context.arc(x, y, 4, 0, 2 * Math.PI);
+      }
     });
     context.stroke();
   }
 
-  async function load() {
-    const response = await fetch('/api/history?serial=' + encodeURIComponent(disk.value));
-    if (!response.ok) throw new Error('Could not load SMART history.');
-    const data = await response.json();
-    if (!disk.options.length && data.disks.length) {
-      disk.replaceChildren(...data.disks.map(serial => new Option(serial, serial)));
-      return load();
+  async function loadHistory() {
+    const request = ++requestNumber;
+    const serial = disk.value;
+    try {
+      const response = await fetch('/api/history?serial=' + encodeURIComponent(serial));
+      if (!response.ok) throw new Error('Could not load SMART history.');
+      const data = await response.json();
+      if (request !== requestNumber) return;
+      disk.replaceChildren(...data.disks.map(item => new Option(item, item)));
+      if (data.disks.includes(serial)) disk.value = serial;
+      if (disk.value !== serial) return loadHistory();
+      const last = data.history[data.history.length - 1];
+      status.textContent = last ? 'Last read ' + new Date(last.collected * 1000).toLocaleString()
+        + ' · ' + data.history.length + (data.history.length === 1 ? ' sample' : ' samples') : 'No samples recorded yet.';
+      draw(data.history, 'temperature', 'Temperature', ' °C');
+      draw(data.history, 'reallocated', 'Reallocated sectors', '');
+      document.querySelector('#self-tests').hidden = !data.tests.length;
+      document.querySelector('#results').replaceChildren(...data.tests.map(test => {
+        const row = document.createElement('tr');
+        for (const value of [testNames[test.kind], stateNames[test.state], new Date(test.started * 1000).toLocaleString()]) {
+          row.insertCell().textContent = value;
+        }
+        return row;
+      }));
+    } catch (error) {
+      if (request === requestNumber) status.textContent = error.message;
     }
-    history = data.history;
-    const keys = new Set(history.flatMap(point => Object.keys(point.metrics)));
-    metric.replaceChildren(...Array.from(keys, key => new Option(names[key] || key, key)));
-    status.textContent = history.length ? history.length + (history.length === 1 ? ' sample' : ' samples') : 'No samples recorded yet.';
-    results.replaceChildren(...data.tests.map(test => {
-      const row = document.createElement('tr');
-      for (const value of [testNames[test.kind], stateNames[test.state], new Date(test.started * 1000).toLocaleString('en-GB')]) {
-        row.insertCell().textContent = value;
-      }
-      return row;
-    }));
-    draw();
   }
 
-  const refresh = () => load().catch(error => { status.textContent = error.message; });
-  disk.addEventListener('change', refresh);
-  metric.addEventListener('change', draw);
-  refresh();
+  async function loadSettings() {
+    try {
+      const response = await fetch('/api/settings');
+      if (!response.ok) return;
+      const data = await response.json();
+      if (!data.editable) return;
+      settings.hidden = false;
+      interval.value = data.interval_minutes;
+      interval.disabled = false;
+      save.disabled = false;
+    } catch (error) {
+      showSettingsStatus('Could not load the read interval.');
+    }
+  }
+
+  function showSettingsStatus(message) {
+    settingsStatus.hidden = false;
+    settingsStatus.textContent = message;
+  }
+
+  settings.addEventListener('submit', async event => {
+    event.preventDefault();
+    interval.disabled = true;
+    save.disabled = true;
+    try {
+      const response = await fetch('/api/settings', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({interval_minutes: interval.valueAsNumber})
+      });
+      if (!response.ok) throw new Error('Could not save the read interval.');
+      const data = await response.json();
+      interval.value = data.interval_minutes;
+      showSettingsStatus('Read interval saved.');
+    } catch (error) {
+      showSettingsStatus(error.message);
+    } finally {
+      interval.disabled = false;
+      save.disabled = false;
+    }
+  });
+
+  disk.addEventListener('change', loadHistory);
+  loadHistory();
+  loadSettings();
+  setInterval(loadHistory, 30000);
 </script>
 </html>

@@ -1,8 +1,10 @@
 import json
+import os
 import subprocess
 import unittest
+from unittest.mock import Mock, patch
 
-from smart_dashboard.direct import DirectReadError, read_report
+from smart_dashboard.direct import DirectReadError, collect, read_report
 
 
 class DirectReaderTest(unittest.TestCase):
@@ -36,3 +38,19 @@ class DirectReaderTest(unittest.TestCase):
 
         with self.assertRaisesRegex(DirectReadError, "exit status 2"):
             read_report("DISK-1", run=run)
+
+    def test_interval_changes_next_attempt_and_ignores_out_of_range_value(self):
+        child = Mock()
+        selector = Mock()
+        selector.select.side_effect = [[True], [], [True]]
+        child.wait.return_value = 0
+        with patch("smart_dashboard.direct.selectors.DefaultSelector") as factory, \
+                patch("smart_dashboard.direct.time.monotonic", side_effect=[100, 120, 400, 400]), \
+                patch.object(os, "read", side_effect=[b"\x00\x05\x00\x01", b""]), \
+                patch("smart_dashboard.direct.read_report", return_value={"serial_number": "DISK-1"}) as read, \
+                patch("smart_dashboard.direct.write_sample") as write:
+            factory.return_value.__enter__.return_value = selector
+            self.assertEqual(collect(child, "DISK-1", last_attempt=100), 0)
+        self.assertEqual([call.args[0] for call in selector.select.call_args_list], [3600, 280, 300])
+        read.assert_called_once_with("DISK-1")
+        write.assert_called_once_with(child.stdin, {"serial_number": "DISK-1"})

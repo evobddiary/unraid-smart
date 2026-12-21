@@ -7,6 +7,7 @@ umask 077
 
 CONFIG_FILE=/boot/config/codex-unraid-smart/repository
 DIRECT_FILE=/boot/config/codex-unraid-smart/direct-read-disk
+DASHBOARD_FILE=/boot/config/codex-unraid-smart/dashboard-listen
 LOCK_FILE=/run/codex-unraid-smart.lock
 SERVICE=unraid-smart-managed
 PREVIOUS=unraid-smart-managed-previous
@@ -40,6 +41,19 @@ direct_options() {
     [[ $target =~ ^/dev/sd[a-z]+$ && -b $target ]] || return 1
     [[ $(tower_identity "$target") == "${allowed[1]}" ]] || return 1
     printf '%s\n' "${allowed[0]}" "${allowed[1]}"
+}
+
+dashboard_address() {
+    local address octet
+    address=$(< "$DASHBOARD_FILE") || return 1
+    [[ $address =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.) &&
+       $address =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
+    local -a octets
+    IFS=. read -r -a octets <<< "$address"
+    for octet in "${octets[@]}"; do
+        ((octet <= 255)) || return 1
+    done
+    printf '%s\n' "$address"
 }
 
 reject() {
@@ -97,9 +111,15 @@ wait_healthy() {
 
 deploy() {
     local digest=$1 repo image current='' previous='' fresh='' result
-    local approved
+    local approved address=''
     local -a mode=(--user=10001:10001)
+    local -a network=(--network=none)
     repo=$(repository) || { reject 'No valid image repository configured on Tower.'; return; }
+    if [[ -e $DASHBOARD_FILE ]]; then
+        address=$(dashboard_address) || { reject 'The WebUI requires a private IPv4 address.'; return; }
+        network=(--network=bridge "--publish=$address:8780:8080" "--env=SMART_WEB_HOST=$address:8780"
+                 "--label=net.unraid.docker.webui=http://$address:8780/")
+    fi
     image="$repo@$digest"
     tower_lock || { reject 'Another deployment is in progress.'; return; }
 
@@ -115,6 +135,10 @@ deploy() {
         reject 'The image must not declare additional volumes.'
         return
     }
+    if [[ -n $address && $(tower_docker image inspect --format '{{index .Config.Labels "io.codex.unraid-smart.web-ui"}}' "$image") != v1 ]]; then
+        reject 'This image does not declare support for the WebUI.'
+        return
+    fi
     ensure_volume || { reject 'The application volume is unavailable or has unexpected settings.'; return; }
     if [[ -e $DIRECT_FILE ]]; then
         approved=$(direct_options) || { reject 'The direct disk is unavailable or does not match its approved serial.'; return; }
@@ -139,7 +163,7 @@ deploy() {
     fi
 
     if fresh=$(tower_docker create --name="$SERVICE" --label "$LABEL=v1" \
-        --network=none --cap-drop=ALL --read-only \
+        "${network[@]}" --cap-drop=ALL --read-only \
         --security-opt=no-new-privileges --pids-limit=128 --memory=256m --cpus=1 \
         --log-opt max-size=5m --log-opt max-file=2 \
         --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
