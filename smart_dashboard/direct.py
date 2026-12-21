@@ -32,10 +32,24 @@ def read_report(expected_serial, run=subprocess.run):
     return report
 
 
-def write_sample(pipe, report):
-    sample = json.dumps({"collected": int(time.time()), "report": report})
-    pipe.write(sample + "\n")
+def write_message(pipe, **fields):
+    pipe.write(json.dumps({"collected": int(time.time()), **fields}) + "\n")
     pipe.flush()
+
+
+def write_sample(pipe, report):
+    write_message(pipe, report=report)
+
+
+def report_failure(pipe, serial, error):
+    print(f"SMART sample unavailable: {error}", file=sys.stderr)
+    if isinstance(error, DirectReadError):
+        detail = str(error)
+    elif isinstance(error, subprocess.TimeoutExpired):
+        detail = "SMART read timed out."
+    else:
+        detail = "The SMART reader could not access the drive."
+    write_message(pipe, serial=serial, error=detail)
 
 
 def collect(child, expected_serial, last_attempt):
@@ -61,14 +75,12 @@ def collect(child, expected_serial, last_attempt):
             try:
                 report = read_report(expected_serial)
             except (DirectReadError, subprocess.TimeoutExpired, OSError) as error:
-                print(f"SMART sample unavailable: {error}", file=sys.stderr)
+                report_failure(child.stdin, expected_serial, error)
                 continue
             write_sample(child.stdin, report)
 
 
 def supervise(expected_serial):
-    last_attempt = time.monotonic()
-    first_report = read_report(expected_serial)
     child_env = dict(os.environ)
     child_env.pop("SMART_DIRECT_SERIAL", None)
     with subprocess.Popen(
@@ -82,6 +94,12 @@ def supervise(expected_serial):
 
         signal.signal(signal.SIGTERM, terminate)
         signal.signal(signal.SIGINT, terminate)
+        last_attempt = time.monotonic()
+        try:
+            first_report = read_report(expected_serial)
+        except (DirectReadError, subprocess.TimeoutExpired, OSError) as error:
+            report_failure(child.stdin, expected_serial, error)
+            return child.wait()
         write_sample(child.stdin, first_report)
         return collect(child, expected_serial, last_attempt)
 

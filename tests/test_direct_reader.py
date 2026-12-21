@@ -4,7 +4,7 @@ import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
-from smart_dashboard.direct import DirectReadError, collect, read_report
+from smart_dashboard.direct import DirectReadError, collect, report_failure, read_report
 
 
 class DirectReaderTest(unittest.TestCase):
@@ -54,3 +54,12 @@ class DirectReaderTest(unittest.TestCase):
         self.assertEqual([call.args[0] for call in selector.select.call_args_list], [3600, 280, 300])
         read.assert_called_once_with("DISK-1")
         write.assert_called_once_with(child.stdin, {"serial_number": "DISK-1"})
+
+    def test_failure_notification_records_safe_reason_without_a_sample(self):
+        pipe = Mock()
+        with patch("smart_dashboard.direct.time.time", return_value=124), \
+                patch("smart_dashboard.direct.print"):
+            report_failure(pipe, "DISK-1", OSError("private operating system detail"))
+        message = json.loads(pipe.write.call_args.args[0])
+        self.assertEqual(message, {"collected": 124, "serial": "DISK-1", "error": "The SMART reader could not access the drive."})
+        pipe.flush.assert_called_once()

@@ -46,12 +46,14 @@ def collect_once(store, path=SOCKET, request=fetch):
             total += 1
         except (OSError, ValueError, http.client.HTTPException):
             logging.warning("A SMART report was unavailable.")
+            store.log_activity("read_failed", f"SMART report unavailable for {serial} through the host bridge.")
     return total
 
 
 def collect_periodically(store, path=SOCKET, changed=None):
     changed = Event() if changed is None else changed
     last_attempt = None
+    bridge_failed = False
     while True:
         changed.clear()
         if last_attempt is not None:
@@ -63,8 +65,12 @@ def collect_periodically(store, path=SOCKET, changed=None):
             if path.is_socket():
                 last_attempt = time.monotonic()
                 collect_once(store, path)
+                bridge_failed = False
                 continue
         except (OSError, ValueError, http.client.HTTPException):
             logging.warning("SMART bridge was unavailable.")
+            if not bridge_failed:
+                store.log_activity("read_failed", "The host SMART bridge did not respond.")
+                bridge_failed = True
         last_attempt = None
         time.sleep(60)

@@ -1,6 +1,7 @@
 import json
 import re
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -10,10 +11,19 @@ ATA_METRICS = {5: "reallocated", 197: "pending", 198: "uncorrectable", 199: "crc
 DEFAULT_INTERVAL = 60
 MIN_INTERVAL = 5
 MAX_INTERVAL = 1440
+ACTIVITY_LIMIT = 250
 
 
 def valid_interval(minutes):
     return type(minutes) is int and MIN_INTERVAL <= minutes <= MAX_INTERVAL
+
+
+def append_activity(db, kind, detail, at):
+    db.execute("INSERT INTO activity (at, kind, detail) VALUES (?, ?, ?)", (int(at), kind, detail))
+    db.execute(
+        "DELETE FROM activity WHERE id <= (SELECT id FROM activity ORDER BY id DESC LIMIT 1 OFFSET ?)",
+        (ACTIVITY_LIMIT,),
+    )
 
 
 def metrics(report):
@@ -51,6 +61,10 @@ class Store:
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY, value INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS activity (
+                    id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
+                    kind TEXT NOT NULL, detail TEXT NOT NULL
+                );
             """)
 
     @contextmanager
@@ -67,6 +81,15 @@ class Store:
         with self.connect() as db:
             db.execute("INSERT OR REPLACE INTO samples VALUES (?, ?, ?)",
                        (serial, int(collected), json.dumps(metrics(report))))
+            append_activity(db, "read", f"SMART report saved for {serial}.", collected)
+
+    def log_activity(self, kind, detail, at=None):
+        with self.connect() as db:
+            append_activity(db, kind, detail, time.time() if at is None else at)
+
+    def activity(self):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute("SELECT at, kind, detail FROM activity ORDER BY id DESC")]
 
     def interval_minutes(self):
         with self.connect() as db:
@@ -77,7 +100,14 @@ class Store:
         if not valid_interval(minutes):
             raise ValueError("Invalid collection interval.")
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT value FROM settings WHERE key = 'interval_minutes'").fetchone()
+            previous = row[0] if row and valid_interval(row[0]) else DEFAULT_INTERVAL
+            if previous == minutes:
+                return
             db.execute("INSERT OR REPLACE INTO settings VALUES ('interval_minutes', ?)", (minutes,))
+            append_activity(db, "interval_changed", f"Read interval changed from {previous} to {minutes} minutes.",
+                            time.time())
 
     def history(self, serial):
         with self.connect() as db:

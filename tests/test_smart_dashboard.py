@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from smart_dashboard.bridge import collect_once
-from smart_dashboard.store import Store, metrics
+from smart_dashboard.store import ACTIVITY_LIMIT, Store, metrics
 
 
 class SmartDashboardTest(unittest.TestCase):
@@ -28,6 +28,14 @@ class SmartDashboardTest(unittest.TestCase):
         restored = Store(self.path)
         self.assertEqual([point["metrics"]["temperature"] for point in restored.history("serial-1")], [29, 32])
         self.assertEqual(restored.schedules()[0]["interval_days"], 7)
+
+    def test_activity_retention_preserves_existing_smart_history(self):
+        self.store.record("serial-1", {"temperature": {"current": 29}}, 100)
+        for at in range(ACTIVITY_LIMIT + 1):
+            self.store.log_activity("startup", "Dashboard process started.", at=at)
+        restored = Store(self.path)
+        self.assertEqual([entry["at"] for entry in restored.activity()], list(range(ACTIVITY_LIMIT, 0, -1)))
+        self.assertEqual(restored.history("serial-1")[0]["metrics"]["temperature"], 29)
 
     def test_schedule_claim_is_not_replayed_after_restart(self):
         self.store.configure("serial-1", "long", 7, "04:30", "Europe/Sofia")
@@ -67,6 +75,7 @@ class SmartDashboardTest(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertEqual(self.store.history("serial-1")[0]["metrics"]["temperature"], 31)
         self.assertEqual(self.store.history("serial-2"), [])
+        self.assertEqual([event["kind"] for event in self.store.activity()], ["read_failed", "read"])
 
 
 if __name__ == "__main__":

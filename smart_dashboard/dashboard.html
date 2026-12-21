@@ -20,8 +20,15 @@
   section { min-width: 0; background: #18262c; border: 1px solid #385057; border-radius: 8px; padding: 16px; }
   output { display: block; font-size: 1.5rem; margin: 8px 0; }
   canvas { display: block; width: 100%; height: auto; }
-  #self-tests { margin-top: 20px; }
+  #self-tests, #activity { margin-top: 20px; }
   td, th { text-align: left; padding: 8px 14px; }
+  #activity table { width: 100%; border-collapse: collapse; }
+  .activity-scroll { max-height: 22rem; overflow: auto; margin-top: 8px; }
+  #activity th { position: sticky; top: 0; background: #18262c; }
+  #activity td { vertical-align: top; border-top: 1px solid #385057; }
+  #activity td:first-child { white-space: nowrap; }
+  #activity td:last-child { overflow-wrap: anywhere; }
+  .read-failed { color: #ffb6a2; }
 </style>
 <h1>SMART History</h1>
 <div class="drive"><label for="disk">Drive</label> <select id="disk"></select></div>
@@ -52,6 +59,16 @@
     <tbody id="results"></tbody>
   </table>
 </div>
+<section id="activity" aria-labelledby="activity-heading">
+  <h2 id="activity-heading">Activity</h2>
+  <p id="activity-empty">No activity recorded yet.</p>
+  <div class="activity-scroll" id="activity-list" tabindex="0" role="region" aria-label="Recent activity" hidden>
+    <table>
+      <thead><tr><th scope="col">Time</th><th scope="col">Event</th><th scope="col">Details</th></tr></thead>
+      <tbody id="activity-rows"></tbody>
+    </table>
+  </div>
+</section>
 <script>
   const disk = document.querySelector('#disk');
   const status = document.querySelector('#status');
@@ -60,10 +77,26 @@
   const save = document.querySelector('#save');
   const settingsStatus = document.querySelector('#settings-status');
   const shortTime = new Intl.DateTimeFormat(undefined, {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'});
+  const activityTime = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'medium'});
+  const activityNames = {startup: 'Startup', read: 'SMART read', read_failed: 'Read failed', interval_changed: 'Interval changed'};
   const testNames = {short: 'Short', long: 'Extended'};
   const stateNames = {claimed: 'Queued', passed: 'Passed', failed: 'Failed', deferred: 'Deferred',
     unsupported: 'Unsupported', interrupted: 'Interrupted'};
   let requestNumber = 0;
+
+  function showActivity(entries) {
+    document.querySelector('#activity-empty').hidden = entries.length > 0;
+    document.querySelector('#activity-list').hidden = !entries.length;
+    document.querySelector('#activity-rows').replaceChildren(...entries.map(entry => {
+      const row = document.createElement('tr');
+      row.insertCell().textContent = activityTime.format(entry.at * 1000);
+      const event = row.insertCell();
+      event.textContent = activityNames[entry.kind] || entry.kind;
+      if (entry.kind === 'read_failed') event.classList.add('read-failed');
+      row.insertCell().textContent = entry.detail;
+      return row;
+    }));
+  }
 
   function draw(history, metric, name, unit) {
     const chart = document.querySelector('#' + metric + '-chart');
@@ -114,6 +147,7 @@
       if (!response.ok) throw new Error('Could not load SMART history.');
       const data = await response.json();
       if (request !== requestNumber) return;
+      showActivity(data.activity || []);
       disk.replaceChildren(...data.disks.map(item => new Option(item, item)));
       if (data.disks.includes(serial)) disk.value = serial;
       if (disk.value !== serial) return loadHistory();
@@ -169,6 +203,7 @@
       const data = await response.json();
       interval.value = data.interval_minutes;
       showSettingsStatus('Read interval saved.');
+      loadHistory();
     } catch (error) {
       showSettingsStatus(error.message);
     } finally {

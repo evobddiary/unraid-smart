@@ -19,3 +19,5 @@ The next deployment attaches only that disk at `/dev/smart-disk:r`. The image mu
 Install the matching `access.sh` as described above. Put Tower's private IPv4 address on one line in `/boot/config/codex-unraid-smart/dashboard-listen`. The next deployment publishes TCP port 8780 on that address. Open the published address and port in a browser. Use this on a trusted LAN because clients with access can view disk history and change the collection interval.
 
 The default interval is 60 minutes. **Read every** accepts whole minutes from 5 to 1440 and saves the value in the existing application volume. The collector reads at startup and times subsequent reads from the latest attempt. It reads SMART reports without starting SMART self-tests. **Temperature** and **Reallocated sectors** display existing samples as soon as the dashboard loads.
+
+**Activity** shows the last 250 dashboard starts, SMART reads, read failures, and interval changes, with the newest event first. The log starts with the image that introduces the feature and persists in the application volume. Docker engine and container logs are available through the existing deployment diagnostics.

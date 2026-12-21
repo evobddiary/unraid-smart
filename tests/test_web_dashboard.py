@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from threading import Lock, Thread
 import unittest
 
-from smart_dashboard.__main__ import Dashboard, ThreadingHTTPServer
+from smart_dashboard.__main__ import Dashboard, ThreadingHTTPServer, record_direct_message
 from smart_dashboard.store import Store
 
 
@@ -68,3 +68,23 @@ class WebDashboardTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b'id="temperature-chart"', body)
         self.assertIn(b'id="reallocated-chart"', body)
+
+    def test_activity_includes_reads_failures_and_interval_changes(self):
+        store = self.server.store
+        store.log_activity("startup", "Dashboard process started.", at=120)
+        store.record("DISK-1", {"temperature": {"current": 35}}, 123)
+        record_direct_message(store, '{"collected":124,"serial":"DISK-1","error":"SMART read timed out."}')
+        self.assertEqual(self.request("POST", "/api/settings", '{"interval_minutes":15}')[0], 200)
+        self.assertEqual(self.request("POST", "/api/settings", '{"interval_minutes":15}')[0], 200)
+        status, body = self.request("GET", "/api/history?serial=DISK-1")
+        self.assertEqual(status, 200)
+        result = json.loads(body)
+        self.assertEqual(result["activity"], Store(self.database).activity())
+        self.assertEqual([entry["kind"] for entry in result["activity"]], [
+            "interval_changed", "read_failed", "read", "startup",
+        ])
+        self.assertIn("60", result["activity"][0]["detail"])
+        self.assertIn("15", result["activity"][0]["detail"])
+        self.assertIn("DISK-1", result["activity"][1]["detail"])
+        self.assertEqual([sample["collected"] for sample in result["history"]], [123])
+        self.assertIn(b'id="activity"', self.request("GET", "/")[1])

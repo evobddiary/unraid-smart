@@ -39,7 +39,7 @@ class Dashboard(BaseHTTPRequestHandler):
         elif request.path == "/api/history":
             serial = parse_qs(request.query).get("serial", [""])[0]
             body = {"disks": self.server.store.disks(), "history": self.server.store.history(serial),
-                    "tests": self.server.store.results(serial)}
+                    "tests": self.server.store.results(serial), "activity": self.server.store.activity()}
             self.send_json(body)
         elif request.path == "/api/settings":
             self.send_json({"interval_minutes": self.server.store.interval_minutes(),
@@ -108,15 +108,20 @@ def health():
     return 0
 
 
-def record_direct_sample(store, line):
-    sample = json.loads(line)
-    report = sample["report"]
-    store.record(report["serial_number"], report, sample["collected"])
+def record_direct_message(store, line):
+    message = json.loads(line)
+    if "error" in message:
+        detail = f"{message['serial']}: {message['error']}"
+        store.log_activity("read_failed", detail, at=message["collected"])
+        return False
+    report = message["report"]
+    store.record(report["serial_number"], report, message["collected"])
+    return True
 
 
 def consume_direct_samples(store):
     for line in sys.stdin:
-        record_direct_sample(store, line)
+        record_direct_message(store, line)
 
 
 def notify_direct_interval(minutes):
@@ -127,8 +132,11 @@ def notify_direct_interval(minutes):
 def serve(direct=False):
     DATA.mkdir(parents=True, exist_ok=True)
     store = Store(DATA / "smart.sqlite3")
+    store.log_activity("startup", "Dashboard process started.")
     if direct:
-        record_direct_sample(store, sys.stdin.readline())
+        initial = sys.stdin.readline()
+        if not initial or not record_direct_message(store, initial):
+            return 1
         notify_direct_interval(store.interval_minutes())
     if SOCKET.exists():
         if not SOCKET.is_socket():
@@ -165,4 +173,4 @@ if __name__ == "__main__":
         store = Store(DATA / "smart.sqlite3")
         print(json.dumps({"drives_with_samples": sum(bool(store.history(disk)) for disk in store.disks())}))
         sys.exit(0)
-    serve(direct=sys.argv[1:] == ["stdin-samples"])
+    sys.exit(serve(direct=sys.argv[1:] == ["stdin-samples"]))
